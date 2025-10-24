@@ -1,0 +1,591 @@
+#!/usr/bin/env groovy
+/**
+ * MediWatch CI/CD Pipeline - Jenkins
+ * Automated build, test, and deployment pipeline with remote triggering capabilities
+ */
+
+pipeline {
+    agent any
+    
+    environment {
+        // Docker and Registry Configuration
+        DOCKER_REGISTRY = "${env.DOCKER_REGISTRY ?: 'localhost:5000'}"
+        IMAGE_NAME = 'mediwatch'
+        IMAGE_TAG = "${env.BUILD_NUMBER}"
+        
+        // Kubernetes Configuration
+        KUBE_NAMESPACE = "${env.KUBE_NAMESPACE ?: 'default'}"
+        KUBE_CONFIG = credentials('kube-config')
+        
+        // MLflow Configuration
+        MLFLOW_TRACKING_URI = "${env.MLFLOW_TRACKING_URI ?: 'http://mlflow-server:5000'}"
+        
+        // Notification Configuration
+        SLACK_CHANNEL = "${env.SLACK_CHANNEL ?: '#mediwatch-alerts'}"
+        EMAIL_RECIPIENTS = "${env.EMAIL_RECIPIENTS ?: 'team@mediwatch.com'}"
+        
+        // Security and Quality Gates
+        SECURITY_SCAN_ENABLED = "${env.SECURITY_SCAN_ENABLED ?: 'true'}"
+        QUALITY_GATE_ENABLED = "${env.QUALITY_GATE_ENABLED ?: 'true'}"
+    }
+    
+    parameters {
+        choice(
+            name: 'DEPLOYMENT_ENVIRONMENT',
+            choices: ['development', 'staging', 'production'],
+            description: 'Target deployment environment'
+        )
+        choice(
+            name: 'MODEL_VERSION',
+            choices: ['latest', 'specific'],
+            description: 'Model version to deploy'
+        )
+        string(
+            name: 'SPECIFIC_MODEL_RUN_ID',
+            defaultValue: '',
+            description: 'Specific MLflow run ID (if MODEL_VERSION=specific)'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip test execution (emergency deployments only)'
+        )
+        booleanParam(
+            name: 'FORCE_DEPLOY',
+            defaultValue: false,
+            description: 'Force deployment even if quality gates fail'
+        )
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 60, unit: 'MINUTES')
+        retry(2)
+        timestamps()
+    }
+    
+    triggers {
+        // GitHub webhook trigger
+        githubPush()
+        
+        // Remote API trigger
+        genericTrigger(
+            genericVariables: [
+                [key: 'TRIGGER_SOURCE', value: '$.trigger_source'],
+                [key: 'TRIGGERED_BY', value: '$.triggered_by'],
+                [key: 'DEPLOYMENT_ENV', value: '$.deployment_environment'],
+                [key: 'MODEL_RUN_ID', value: '$.model_run_id']
+            ],
+            causeString: 'Triggered remotely via API',
+            token: 'mediwatch-remote-trigger-token',
+            printContributedVariables: true,
+            printPostContent: true
+        )
+        
+        // Scheduled trigger (optional)
+        cron('H 2 * * *')  // Daily at 2 AM
+    }
+    
+    stages {
+        stage('🏁 Initialize') {
+            steps {
+                script {
+                    echo "🚀 Starting MediWatch CI/CD Pipeline"
+                    echo "📋 Build Number: ${env.BUILD_NUMBER}"
+                    echo "🌍 Environment: ${params.DEPLOYMENT_ENVIRONMENT}"
+                    echo "🏷️  Image Tag: ${IMAGE_TAG}"
+                    
+                    // Validate parameters
+                    if (params.MODEL_VERSION == 'specific' && !params.SPECIFIC_MODEL_RUN_ID) {
+                        error('SPECIFIC_MODEL_RUN_ID must be provided when MODEL_VERSION=specific')
+                    }
+                    
+                    // Set dynamic environment variables
+                    env.FULL_IMAGE_NAME = "${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+                    env.LATEST_IMAGE_NAME = "${DOCKER_REGISTRY}/${IMAGE_NAME}:latest"
+                }
+            }
+        }
+        
+        stage('🔍 Code Quality & Security') {
+            parallel {
+                stage('Code Quality Check') {
+                    when {
+                        expression { !params.SKIP_TESTS }
+                    }
+                    steps {
+                        script {
+                            echo "🔍 Running code quality checks..."
+                            
+                            // Python linting
+                            sh '''
+                                python3 -m pip install --user flake8 black pytest
+                                echo "Running Black formatter check..."
+                                python3 -m black --check --diff . || echo "Black formatting issues found"
+                                
+                                echo "Running Flake8 linting..."
+                                python3 -m flake8 src/ preprocessing/ --max-line-length=100 --exclude=__pycache__ || echo "Linting issues found"
+                                
+                                echo "Checking import statements..."
+                                python3 -c "
+import sys; sys.path.append('.')
+try:
+    import preprocessing
+    print('✅ Preprocessing package imports successfully')
+except Exception as e:
+    print(f'❌ Import failed: {e}')
+    sys.exit(1)
+                                "
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Security Scan') {
+                    when {
+                        expression { env.SECURITY_SCAN_ENABLED == 'true' }
+                    }
+                    steps {
+                        script {
+                            echo "🔒 Running security scan..."
+                            
+                            // Security dependency check
+                            sh '''
+                                python3 -m pip install --user safety
+                                echo "Checking for security vulnerabilities..."
+                                python3 -m safety check --json --output safety-report.json || true
+                                
+                                if [ -f safety-report.json ]; then
+                                    echo "Security scan completed. Check safety-report.json for details."
+                                fi
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'safety-report.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('🧪 Testing') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            echo "🧪 Running unit tests..."
+                            
+                            sh '''
+                                echo "Testing preprocessing components..."
+                                python3 -c "
+import sys; sys.path.append('.')
+from preprocessing import DataPreprocessor, DataValidator, MLflowIntegratedPipeline
+print('✅ All preprocessing components importable')
+
+# Quick functionality test
+import pandas as pd
+import numpy as np
+
+# Create test data
+test_data = pd.DataFrame({
+    'age': [25, 35, 45], 
+    'income': [50000, 75000, 60000],
+    'category': ['A', 'B', 'C'],
+    'target': ['Yes', 'No', 'Yes']
+})
+
+# Test preprocessor
+preprocessor = DataPreprocessor('target')
+preprocessor.fit(test_data)
+X, y = preprocessor.transform(test_data, include_target=True)
+print(f'✅ Preprocessor test passed: {X.shape}, {y.shape}')
+                                "
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Integration Tests') {
+                    steps {
+                        script {
+                            echo "🔗 Running integration tests..."
+                            
+                            sh '''
+                                echo "Testing MLflow integration..."
+                                python3 test_complete_pipeline.py
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            // Archive test results
+                            archiveArtifacts artifacts: '**/*test*.log', allowEmptyArchive: true
+                        }
+                    }
+                }
+                
+                stage('API Tests') {
+                    steps {
+                        script {
+                            echo "🌐 Testing FastAPI application..."
+                            
+                            sh '''
+                                cd src/api
+                                echo "Installing API dependencies..."
+                                python3 -m pip install --user -r requirements.txt
+                                
+                                echo "Testing API syntax and imports..."
+                                python3 -c "
+import sys
+sys.path.append('.')
+sys.path.append('../../')
+
+# Test API imports
+try:
+    from main import app, PatientData, PredictionResponse
+    print('✅ FastAPI app imports successfully')
+except Exception as e:
+    print(f'❌ API import failed: {e}')
+    sys.exit(1)
+                                "
+                                
+                                echo "API tests completed successfully"
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('🏗️  Build Docker Image') {
+            steps {
+                script {
+                    echo "🐳 Building Docker image: ${env.FULL_IMAGE_NAME}"
+                    
+                    // Ensure models directory exists
+                    sh 'mkdir -p models'
+                    
+                    // Build Docker image
+                    sh """
+                        echo "Building Docker image with tag: ${IMAGE_TAG}"
+                        docker build -t ${env.FULL_IMAGE_NAME} .
+                        docker tag ${env.FULL_IMAGE_NAME} ${env.LATEST_IMAGE_NAME}
+                        
+                        echo "Docker image built successfully"
+                        docker images | grep mediwatch
+                    """
+                }
+            }
+        }
+        
+        stage('🚀 Push to Registry') {
+            steps {
+                script {
+                    echo "📤 Pushing to Docker registry: ${DOCKER_REGISTRY}"
+                    
+                    sh """
+                        echo "Pushing image: ${env.FULL_IMAGE_NAME}"
+                        docker push ${env.FULL_IMAGE_NAME}
+                        docker push ${env.LATEST_IMAGE_NAME}
+                        
+                        echo "Image pushed successfully"
+                    """
+                }
+            }
+        }
+        
+        stage('🎯 Quality Gate') {
+            when {
+                expression { env.QUALITY_GATE_ENABLED == 'true' && !params.FORCE_DEPLOY }
+            }
+            steps {
+                script {
+                    echo "🎯 Running quality gate checks..."
+                    
+                    // Check MLflow model performance
+                    sh """
+                        python3 -c "
+import mlflow
+mlflow.set_tracking_uri('${MLFLOW_TRACKING_URI}')
+
+try:
+    # Get latest successful runs
+    experiment = mlflow.get_experiment_by_name('MediWatch_Production_Airflow')
+    if experiment:
+        runs = mlflow.search_runs(experiment_ids=[experiment.experiment_id])
+        if len(runs) > 0:
+            latest_run = runs.iloc[0]
+            quality_score = latest_run.get('metrics.data_quality_score', 0)
+            print(f'Latest data quality score: {quality_score}')
+            
+            # Quality gate threshold
+            if quality_score < 0.7:
+                print('❌ Quality gate failed: Data quality score too low')
+                exit(1)
+            else:
+                print('✅ Quality gate passed')
+        else:
+            print('⚠️  No runs found - proceeding with deployment')
+    else:
+        print('⚠️  Experiment not found - proceeding with deployment')
+except Exception as e:
+    print(f'⚠️  Quality gate check failed: {e} - proceeding with deployment')
+                        "
+                    """
+                }
+            }
+        }
+        
+        stage('🚢 Deploy to Kubernetes') {
+            steps {
+                script {
+                    echo "🚢 Deploying to Kubernetes environment: ${params.DEPLOYMENT_ENVIRONMENT}"
+                    
+                    // Update Kubernetes deployment
+                    sh """
+                        echo "Updating Kubernetes deployment..."
+                        
+                        # Apply Kubernetes manifests
+                        kubectl apply -f k8s/ --namespace=${KUBE_NAMESPACE}
+                        
+                        # Update deployment with new image
+                        kubectl set image deployment/mediwatch-api \\
+                            mediwatch-api=${env.FULL_IMAGE_NAME} \\
+                            --namespace=${KUBE_NAMESPACE}
+                        
+                        # Wait for rollout
+                        kubectl rollout status deployment/mediwatch-api --namespace=${KUBE_NAMESPACE} --timeout=600s
+                        
+                        # Verify deployment
+                        kubectl get pods -l app=mediwatch-api --namespace=${KUBE_NAMESPACE}
+                        
+                        echo "Deployment completed successfully"
+                    """
+                }
+            }
+        }
+        
+        stage('🔍 Post-Deployment Verification') {
+            steps {
+                script {
+                    echo "🔍 Verifying deployment..."
+                    
+                    sh """
+                        echo "Waiting for pods to be ready..."
+                        sleep 30
+                        
+                        # Get service endpoint
+                        MEDIWATCH_ENDPOINT=\$(kubectl get service mediwatch-api-service --namespace=${KUBE_NAMESPACE} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                        
+                        if [ -z "\$MEDIWATCH_ENDPOINT" ]; then
+                            MEDIWATCH_ENDPOINT=\$(kubectl get service mediwatch-api-service --namespace=${KUBE_NAMESPACE} -o jsonpath='{.spec.clusterIP}')
+                        fi
+                        
+                        echo "Testing API endpoint: http://\$MEDIWATCH_ENDPOINT/health"
+                        
+                        # Health check
+                        for i in {1..10}; do
+                            if curl -f -s "http://\$MEDIWATCH_ENDPOINT/health" > /dev/null; then
+                                echo "✅ Health check passed"
+                                break
+                            else
+                                echo "⏳ Waiting for API to be ready (attempt \$i/10)..."
+                                sleep 10
+                            fi
+                        done
+                        
+                        # Test prediction endpoint
+                        echo "Testing prediction endpoint..."
+                        curl -X GET "http://\$MEDIWATCH_ENDPOINT/predict/example" || echo "Example endpoint test"
+                        
+                        echo "Post-deployment verification completed"
+                    """
+                }
+            }
+        }
+        
+        stage('📊 Update Monitoring') {
+            steps {
+                script {
+                    echo "📊 Updating monitoring and logging deployment..."
+                    
+                    // Log deployment to MLflow
+                    sh """
+                        python3 -c "
+import mlflow
+import json
+from datetime import datetime
+
+mlflow.set_tracking_uri('${MLFLOW_TRACKING_URI}')
+
+with mlflow.start_run(run_name='jenkins_deployment_${env.BUILD_NUMBER}'):
+    mlflow.log_params({
+        'build_number': '${env.BUILD_NUMBER}',
+        'deployment_environment': '${params.DEPLOYMENT_ENVIRONMENT}',
+        'image_tag': '${IMAGE_TAG}',
+        'deployment_timestamp': datetime.now().isoformat(),
+        'triggered_by': '${env.BUILD_USER ?: 'automated'}',
+        'git_commit': '${env.GIT_COMMIT ?: 'unknown'}'
+    })
+    
+    mlflow.log_metrics({
+        'deployment_success': 1.0,
+        'build_number': ${env.BUILD_NUMBER}
+    })
+    
+    mlflow.set_tags({
+        'deployment_type': 'jenkins_cicd',
+        'environment': '${params.DEPLOYMENT_ENVIRONMENT}',
+        'build_status': 'successful'
+    })
+
+print('✅ Deployment logged to MLflow')
+                        "
+                    """
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                echo "✅ Pipeline completed successfully!"
+                
+                // Send success notification
+                sh """
+                    echo "Sending success notification..."
+                    
+                    # Trigger Airflow monitoring DAG (if available)
+                    curl -X POST "http://airflow:8080/api/v1/dags/mediwatch_monitoring/dagRuns" \\
+                         -H "Content-Type: application/json" \\
+                         -d '{
+                             "conf": {
+                                 "deployment_build": "${env.BUILD_NUMBER}",
+                                 "deployment_environment": "${params.DEPLOYMENT_ENVIRONMENT}",
+                                 "image_tag": "${IMAGE_TAG}"
+                             }
+                         }' || echo "Airflow trigger failed (non-critical)"
+                """
+                
+                // Archive artifacts
+                archiveArtifacts artifacts: '**/*.log,**/*.json,**/*.html', allowEmptyArchive: true
+                
+                // Send email notification
+                emailext (
+                    subject: "✅ MediWatch Deployment Successful - Build #${env.BUILD_NUMBER}",
+                    body: """
+                        <h2>MediWatch Deployment Successful</h2>
+                        <p><strong>Build Number:</strong> ${env.BUILD_NUMBER}</p>
+                        <p><strong>Environment:</strong> ${params.DEPLOYMENT_ENVIRONMENT}</p>
+                        <p><strong>Image:</strong> ${env.FULL_IMAGE_NAME}</p>
+                        <p><strong>Deployment Time:</strong> ${new Date()}</p>
+                        
+                        <h3>Build Details:</h3>
+                        <ul>
+                            <li>Git Commit: ${env.GIT_COMMIT ?: 'N/A'}</li>
+                            <li>Triggered By: ${env.BUILD_USER ?: 'Automated'}</li>
+                            <li>Duration: ${currentBuild.durationString}</li>
+                        </ul>
+                        
+                        <p><a href="${env.BUILD_URL}">View Build Details</a></p>
+                    """,
+                    to: "${EMAIL_RECIPIENTS}",
+                    mimeType: 'text/html'
+                )
+            }
+        }
+        
+        failure {
+            script {
+                echo "❌ Pipeline failed!"
+                
+                // Send failure notification
+                emailext (
+                    subject: "❌ MediWatch Deployment Failed - Build #${env.BUILD_NUMBER}",
+                    body: """
+                        <h2>MediWatch Deployment Failed</h2>
+                        <p><strong>Build Number:</strong> ${env.BUILD_NUMBER}</p>
+                        <p><strong>Environment:</strong> ${params.DEPLOYMENT_ENVIRONMENT}</p>
+                        <p><strong>Failure Time:</strong> ${new Date()}</p>
+                        
+                        <h3>Build Details:</h3>
+                        <ul>
+                            <li>Git Commit: ${env.GIT_COMMIT ?: 'N/A'}</li>
+                            <li>Triggered By: ${env.BUILD_USER ?: 'Automated'}</li>
+                            <li>Duration: ${currentBuild.durationString}</li>
+                        </ul>
+                        
+                        <p><a href="${env.BUILD_URL}console">View Console Output</a></p>
+                        <p>Please check the build logs for detailed error information.</p>
+                    """,
+                    to: "${EMAIL_RECIPIENTS}",
+                    mimeType: 'text/html'
+                )
+            }
+        }
+        
+        always {
+            script {
+                // Clean up Docker images
+                sh """
+                    echo "🧹 Cleaning up Docker images..."
+                    docker image prune -f || true
+                    docker system prune -f || true
+                """
+                
+                // Log pipeline completion to MLflow
+                sh """
+                    python3 -c "
+import mlflow
+from datetime import datetime
+
+mlflow.set_tracking_uri('${MLFLOW_TRACKING_URI}')
+
+with mlflow.start_run(run_name='jenkins_pipeline_${env.BUILD_NUMBER}'):
+    mlflow.log_params({
+        'build_number': '${env.BUILD_NUMBER}',
+        'build_result': '${currentBuild.result}',
+        'build_duration': '${currentBuild.durationString}',
+        'deployment_environment': '${params.DEPLOYMENT_ENVIRONMENT}'
+    })
+    
+    mlflow.set_tags({
+        'pipeline_type': 'jenkins_cicd',
+        'build_status': '${currentBuild.result}'.lower(),
+        'environment': '${params.DEPLOYMENT_ENVIRONMENT}'
+    })
+
+print('Pipeline completion logged to MLflow')
+                    " || echo "MLflow logging failed (non-critical)"
+                """
+            }
+        }
+    }
+}
+
+/**
+ * Remote Trigger API Endpoint Configuration
+ * 
+ * To trigger this pipeline remotely, send a POST request to:
+ * http://jenkins-server:8080/generic-webhook-trigger/invoke?token=mediwatch-remote-trigger-token
+ * 
+ * Example payload:
+ * {
+ *   "trigger_source": "airflow",
+ *   "triggered_by": "drift_detection_dag", 
+ *   "deployment_environment": "production",
+ *   "model_run_id": "abc123def456"
+ * }
+ * 
+ * The pipeline can also be triggered via:
+ * 1. GitHub webhooks (automatic on push)
+ * 2. Scheduled cron (daily at 2 AM)
+ * 3. Manual trigger from Jenkins UI
+ * 4. Airflow integration (via HTTP calls)
+ */

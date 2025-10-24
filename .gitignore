@@ -1,0 +1,92 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# MLflow
+mlruns/
+mlflow.db
+mlflow_artifacts/
+
+# Airflow
+logs/
+airflow.cfg
+airflow.db
+webserver_config.py
+
+# Docker
+.dockerignore
+
+# Kubernetes
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+/tmp/
+temp/
+
+# Test artifacts
+test_results/
+coverage/
+.coverage
+.pytest_cache/
+.tox/
+
+# Model artifacts (exclude large files but keep structure)
+models/*.joblib
+models/*.pkl
+models/*.h5
+
+# Monitoring outputs
+monitoring_reports/
+drift_reports/
+
+# Development files (cleaned up)
+CONTINUATION_CHECKLIST.md
+PROJECT_SUBMISSION_SUMMARY.md
+SUBMISSION_VERIFICATION_CHECKLIST.md
+debug_*.py
+test_*.py.backup
+
+# Large datasets (keep structure, document separately)
+# data/*.csv  # Uncomment to exclude large datasets
+
+# Jupyter checkpoints
+.ipynb_checkpoints/

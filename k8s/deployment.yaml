@@ -1,0 +1,222 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mediwatch-api
+  labels:
+    app: mediwatch-api
+    version: v1.0
+    component: inference-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mediwatch-api
+  template:
+    metadata:
+      labels:
+        app: mediwatch-api
+        version: v1.0
+        component: inference-api
+    spec:
+      containers:
+      - name: mediwatch-api
+        image: mediwatch:latest
+        ports:
+        - containerPort: 8000
+          name: http-api
+        env:
+        - name: MLFLOW_TRACKING_URI
+          value: "http://mlflow-service:5000"
+        - name: API_ENV  
+          value: "production"
+        - name: LOG_LEVEL
+          value: "INFO"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          successThreshold: 1
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          successThreshold: 1
+          failureThreshold: 3
+        volumeMounts:
+        - name: model-storage
+          mountPath: /app/models
+          readOnly: true
+        - name: config-volume
+          mountPath: /app/config
+          readOnly: true
+      volumes:
+      - name: model-storage
+        persistentVolumeClaim:
+          claimName: mediwatch-model-pvc
+      - name: config-volume
+        configMap:
+          name: mediwatch-config
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mediwatch-api-service
+  labels:
+    app: mediwatch-api
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 80
+    targetPort: 8000
+    protocol: TCP
+    name: http
+  selector:
+    app: mediwatch-api
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mediwatch-config
+data:
+  api_config.json: |
+    {
+      "model_config": {
+        "auto_reload": true,
+        "cache_duration": 3600,
+        "fallback_model": "random_forest"
+      },
+      "monitoring": {
+        "enable_drift_detection": true,
+        "drift_threshold": 0.1,
+        "alert_email": "admin@mediwatch.com"
+      },
+      "api_settings": {
+        "rate_limit": "100/minute",
+        "timeout": 30,
+        "max_payload_size": "1MB"
+      }
+    }
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mediwatch-model-pvc
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: standard
+
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mediwatch-api-ingress
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+  - hosts:
+    - api.mediwatch.com
+    secretName: mediwatch-api-tls
+  rules:
+  - host: api.mediwatch.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: mediwatch-api-service
+            port:
+              number: 80
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mediwatch-api-serviceaccount
+  labels:
+    app: mediwatch-api
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mediwatch-api-role
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mediwatch-api-rolebinding
+subjects:
+- kind: ServiceAccount
+  name: mediwatch-api-serviceaccount
+  namespace: default
+roleRef:
+  kind: Role
+  name: mediwatch-api-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mediwatch-api-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mediwatch-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
